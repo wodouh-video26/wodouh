@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>وضوح — توضيح الفيديو بالذكاء الاصطناعي</title>
+<style>
+:root{--bg:#0d0d10;--card:#17171c;--line:#2b2b33;--gold:#d4af37;--txt:#f2efe6;--mut:#a5a29a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,"Segoe UI",Tahoma,sans-serif;line-height:1.7}
+main{max-width:760px;margin:auto;padding:24px 16px 60px}
+h1{color:var(--gold);text-align:center;margin:8px 0 0;font-size:2rem}
+.sub{text-align:center;color:var(--mut);margin:4px 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+.drop{display:block;text-align:center;border:2px dashed var(--gold);border-radius:14px;padding:30px 12px;cursor:pointer}
+label.f{display:block;color:var(--mut);margin-bottom:12px;font-size:.92rem}
+select{width:100%;margin-top:4px;padding:11px;border-radius:10px;background:#0d0d10;color:var(--txt);border:1px solid var(--line);font:inherit}
+button,.dl{display:block;width:100%;padding:13px;border:0;border-radius:10px;background:var(--gold);color:#111;font:bold 1rem system-ui;text-align:center;cursor:pointer;text-decoration:none;margin-top:8px}
+button.alt{background:transparent;color:var(--gold);border:1px solid var(--gold)}
+button:disabled{opacity:.4;cursor:default}
+progress{width:100%;height:12px;accent-color:var(--gold)}
+canvas,video{width:100%;border-radius:10px;background:#000;display:block}
+.cmp{display:grid;gap:8px;grid-template-columns:1fr 1fr}
+.cmp p{margin:4px 0 0;text-align:center;color:var(--mut);font-size:.85rem}
+.err{color:#ff8a80}
+small{color:var(--mut)}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>وضوح</h1>
+<p class="sub">وضّح فيديوك بالذكاء الاصطناعي · مجاني · بدون علامة مائية · الفيديو ما يطلع من جهازك</p>
+
+<div id="support" class="card err" hidden></div>
+
+<label class="card drop" for="file">📁 اختر فيديو (لحد 5 دقائق)<br><small id="info">MP4 / MOV / WebM</small></label>
+<input id="file" type="file" accept="video/*" hidden>
+
+<div class="card">
+  <label class="f">الدقة المطلوبة
+    <select id="res">
+      <option value="0">نفس الدقة (توضيح فقط)</option>
+      <option value="480">480p</option>
+      <option value="720">720p HD</option>
+      <option value="1080" selected>1080p Full HD</option>
+      <option value="1440">1440p 2K</option>
+      <option value="2160">2160p 4K</option>
+    </select>
+  </label>
+  <label class="f">نوع الذكاء الاصطناعي
+    <select id="model">
+      <option value="fast">سريع — فيديو واضح نوعاً ما</option>
+      <option value="bal" selected>متوازن (ينصح به)</option>
+      <option value="best">أقوى — Real-ESRGAN (بطيء جداً)</option>
+      <option value="anime">أنمي وكرتون</option>
+    </select>
+  </label>
+  <button id="preview" class="alt" disabled>👁 معاينة على لقطة واحدة</button>
+  <button id="start" disabled>✨ ابدأ التوضيح</button>
+  <button id="cancel" class="alt" hidden>إلغاء</button>
+</div>
+
+<div id="prevBox" class="card" hidden>
+  <div class="cmp">
+    <div><canvas id="before"></canvas><p>قبل</p></div>
+    <div><canvas id="after"></canvas><p>بعد</p></div>
+  </div>
+  <small id="eta"></small>
+</div>
+
+<div id="progBox" class="card" hidden>
+  <progress id="bar" max="1" value="0"></progress>
+  <div id="status" role="status"></div>
+</div>
+
+<div id="outBox" class="card" hidden>
+  <video id="out" controls playsinline></video>
+  <a id="dl" class="dl">⬇️ تنزيل الفيديو</a>
+</div>
+
+<p><small>يحتاج Chrome أو Edge حديث وكرت شاشة يدعم WebGPU. الكمبيوتر أفضل بكثير من الموبايل. خلي الصفحة مفتوحة وظاهرة أثناء المعالجة.</small></p>
+</main>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const WEIGHTS = "https://cdn.jsdelivr.net/gh/sb2702/websr@v0.1.0/weights/";
+const MODELS = {
+  fast:  {net:"websr/cnn-s",  file:"websr/cnn-s.bin"},
+  bal:   {net:"websr/cnn-l",  file:"websr/cnn-l.bin"},
+  best:  {net:"realesrgan/x4v3", file:"realesrgan/x4v3.bin"},
+  anime: {net:"anime4k/cnn-2x-l", file:"anime4k/cnn-2x-l.json", json:true}
+};
+const MAX_SEC = 5 * 60 + 2;
+let MB, WebSR, file, meta, conversion, busy = false, canceled = false, outUrl;
+const cache = {};
+
+function fail(msg){ $("support").textContent = msg; $("support").hidden = false; }
+
+async function libs(){
+  if (MB) return;
+  const [mb, ws] = await Promise.all([
+    import("https://cdn.jsdelivr.net/npm/mediabunny@1.66.4/+esm"),
+    import("https://cdn.jsdelivr.net/npm/@websr/websr@0.1.1/+esm")
+  ]);
+  WebSR = ws.default?.default || ws.default || ws.WebSR;
+  MB = mb;
+}
+
+async function weights(key){
+  if (cache[key]) return cache[key];
+  const m = MODELS[key];
+  const r = await fetch(WEIGHTS + m.file);
+  if (!r.ok) throw new Error("تعذر تحميل نموذج الذكاء الاصطناعي (" + r.status + "). جرّب نوعاً آخر.");
+  return cache[key] = m.json ? await r.json() : WebSR.parseBinaryWeights(await r.arrayBuffer());
+}
+
+const even = n => Math.max(2, Math.round(n / 2) * 2);
+function outSize(w, h){
+  // "p" تعني طول الضلع الأقصر، حتى تصح للفيديو العمودي
+  const target = +$("res").value || Math.min(w, h);
+  const k = target / Math.min(w, h);
+  return {width: even(w * k), height: even(h * k)};
+}
+
+async function makeUpscaler(size){
+  const key = $("model").value;
+  const gpu = await WebSR.initWebGPU();
+  if (!gpu) throw new Error("جهازك أو متصفحك لا يدعم WebGPU.");
+  const canvas = new OffscreenCanvas(2, 2);
+  const sr = new WebSR({
+    gpu, canvas, network_name: MODELS[key].net, weights: await weights(key),
+    resolution: {width: meta.w, height: meta.h}, outputResolution: size
+  });
+  return {sr, canvas};
+}
+
+function setBusy(b){
+  busy = b;
+  $("start").disabled = $("preview").disabled = b || !file || !meta;
+  $("file").disabled = $("res").disabled = $("model").disabled = b;
+}
+
+$("file").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  file = null; meta = null; setBusy(false);
+  $("support").hidden = true; $("prevBox").hidden = $("outBox").hidden = $("progBox").hidden = true;
+  $("info").textContent = "جارِ القراءة…";
+  try {
+    await libs();
+    const input = new MB.Input({source: new MB.BlobSource(f), formats: MB.ALL_FORMATS});
+    const track = await input.getPrimaryVideoTrack();
+    if (!track) throw new Error("الملف لا يحتوي على فيديو.");
+    if (!(await track.canDecode())) throw new Error("متصفحك لا يستطيع فك ترميز هذا الفيديو. حوّله إلى MP4 (H.264).");
+    const duration = await input.computeDuration();
+    if (duration > MAX_SEC) throw new Error("الفيديو أطول من 5 دقائق.");
+    const w = await track.getDisplayWidth(), h = await track.getDisplayHeight();
+    file = f; meta = {w, h, duration};
+    $("info").textContent = `${f.name} — ${w}×${h} — ${Math.floor(duration/60)}:${String(Math.floor(duration%60)).padStart(2,"0")}`;
+  } catch (err) {
+    $("info").textContent = "اختر ملفاً آخر";
+    fail(err.message);
+  }
+  setBusy(false);
+};
+
+$("preview").onclick = async () => {
+  setBusy(true); $("support").hidden = true; $("prevBox").hidden = false;
+  $("eta").textContent = "جارِ تحميل النموذج ومعالجة لقطة…";
+  let up, sample, frame;
+  try {
+    const input = new MB.Input({source: new MB.BlobSource(file), formats: MB.ALL_FORMATS});
+    const track = await input.getPrimaryVideoTrack();
+    const sink = new MB.VideoSampleSink(track);
+    sample = await sink.getSample((await track.getFirstTimestamp()) + meta.duration / 3);
+    if (!sample) throw new Error("تعذر قراءة لقطة من الفيديو.");
+    const src = new OffscreenCanvas(meta.w, meta.h);
+    sample.draw(src.getContext("2d"), 0, 0, meta.w, meta.h);
+    frame = await createImageBitmap(src);
+    const size = outSize(meta.w, meta.h);
+    up = await makeUpscaler(size);
+    await up.sr.render(frame);                 // تسخين
+    const t = performance.now();
+    await up.sr.render(frame);
+    const a = $("after"), b = $("before");
+    a.width = b.width = size.width; a.height = b.height = size.height;
+    a.getContext("2d").drawImage(up.canvas, 0, 0);
+    await new Promise(requestAnimationFrame);
+    const perFrame = (performance.now() - t) / 1000;
+    b.getContext("2d").drawImage(frame, 0, 0, size.width, size.height);
+    const mins = Math.max(1, Math.ceil(perFrame * meta.duration * 30 / 60));
+    $("eta").textContent = `الناتج ${size.width}×${size.height} — الوقت التقريبي للفيديو كامل: ${mins} دقيقة (بافتراض 30 إطار بالثانية).`;
+  } catch (err) {
+    $("prevBox").hidden = true; fail(err.message);
+  } finally {
+    sample?.close(); frame?.close(); up?.sr.destroy();
+    setBusy(false);
+  }
+};
+
+$("start").onclick = async () => {
+  setBusy(true); canceled = false;
+  $("support").hidden = true; $("outBox").hidden = true; $("progBox").hidden = false; $("cancel").hidden = false;
+  $("bar").value = 0; $("status").textContent = "جارِ تحميل النموذج…";
+  let up, lock;
+  try {
+    lock = await navigator.wakeLock?.request("screen").catch(() => null);
+    const size = outSize(meta.w, meta.h);
+    up = await makeUpscaler(size);
+    const input = new MB.Input({source: new MB.BlobSource(file), formats: MB.ALL_FORMATS});
+    const output = new MB.Output({format: new MB.Mp4OutputFormat({fastStart: "in-memory"}), target: new MB.BufferTarget()});
+    const src = new OffscreenCanvas(meta.w, meta.h), ctx = src.getContext("2d");
+    const bitrate = Math.round(Math.min(45e6, Math.max(2e6, size.width * size.height * 30 * 0.12)));
+    conversion = await MB.Conversion.init({
+      input, output,
+      video: {
+        codec: "avc", bitrate, forceTranscode: true,
+        processedWidth: size.width, processedHeight: size.height,
+        process: async sample => {
+          ctx.drawImage(sample.toCanvasImageSource(), 0, 0, meta.w, meta.h);
+          const bmp = await createImageBitmap(src);
+          try { await up.sr.render(bmp); } finally { bmp.close(); }
+          return up.canvas;
+        }
+      }
+    });
+    if (canceled) return;
+    const lost = conversion.discardedTracks.map(d => d.track.type);
+    if (!conversion.isValid || lost.includes("video"))
+      throw new Error("متصفحك لا يستطيع ترميز هذه الدقة. اختر دقة أقل.");
+    const began = performance.now();
+    conversion.onProgress = p => {
+      $("bar").value = p;
+      const left = p > 0.01 ? Math.ceil((performance.now() - began) / 1000 * (1 - p) / p / 60) : null;
+      $("status").textContent = `${Math.floor(p * 100)}%` + (left ? ` — باقي حوالي ${left} دقيقة` : "");
+    };
+    await conversion.execute();
+    if (outUrl) URL.revokeObjectURL(outUrl);
+    outUrl = URL.createObjectURL(new Blob([output.target.buffer], {type: "video/mp4"}));
+    $("out").src = outUrl;
+    $("dl").href = outUrl;
+    $("dl").download = file.name.replace(/\.[^.]+$/, "") + `-${size.width}x${size.height}.mp4`;
+    $("outBox").hidden = false;
+    $("bar").value = 1;
+    $("status").textContent = "✅ اكتمل" + (lost.includes("audio") ? " — تنبيه: تعذر نقل الصوت في هذا المتصفح." : "");
+  } catch (err) {
+    if (!canceled) { fail(err.message); $("progBox").hidden = true; }
+  } finally {
+    up?.sr.destroy(); lock?.release(); conversion = null;
+    $("cancel").hidden = true;
+    if (canceled) $("progBox").hidden = true;
+    setBusy(false);
+  }
+};
+
+$("cancel").onclick = () => { canceled = true; conversion?.cancel(); };
+window.addEventListener("beforeunload", e => { if (busy) e.preventDefault(); });
+
+if (!navigator.gpu || !window.VideoEncoder)
+  fail("متصفحك لا يدعم WebGPU / WebCodecs. افتح الموقع بآخر إصدار من Chrome أو Edge.");
+</script>
+</body>
+</html>
